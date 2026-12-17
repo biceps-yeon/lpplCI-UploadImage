@@ -48,7 +48,7 @@ python run_local.py --market KR   # 또는 --market US (기본값 KR)
  - `run_GithubAction.py`: 깃허브 액션 엔트리포인트 (`--market KR|US`)
  - `run_local.py`: 로컬 엔트리포인트 (.env 로드)
  - `config.py`: 마켓별 티커 목록
- - `engine/DataLoader.py`: 최근 10년 종가 로드 (한국 지수/종목은 네이버 차트 API, 실패 시 및 그 외 종목은 yfinance)
+ - `engine/DataLoader.py`: 최근 10년 종가 로드 (한국 지수/종목은 네이버 차트 API, 원달러 환율은 네이버 매매기준율, 실패 시 및 그 외 종목은 yfinance)
  - `engine/ComputeLPPLCI.py`: LPPLS nested fit 계산 (캐시 기반 증분 계산)
  - `engine/plot_confidence_indicators.py`: 가격 + pos/neg confidence indicator 차트
  - `engine/cloudinary_uploader.py`: 티커별 계산 → 이미지 저장 → Cloudinary 업로드 루프

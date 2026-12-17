@@ -13,6 +13,11 @@ YEAR_LENGTH = 10
 NAVER_CHART_URL = "https://fchart.stock.naver.com/sise.nhn"
 NAVER_INDEX_SYMBOLS = {"^KS11": "KOSPI", "^KQ11": "KOSDAQ"}
 
+# 환율은 네이버 시장지표 API (하나은행 고시 매매기준율, 한국 영업일 기준). 한 번에 최대 60건
+NAVER_FX_URL = "https://m.stock.naver.com/front-api/marketIndex/prices"
+NAVER_FX_SYMBOLS = {"KRW=X": "FX_USDKRW"}
+NAVER_FX_PAGE_SIZE = 60
+
 
 def _naver_symbol(ticker_symbol):
     if ticker_symbol in NAVER_INDEX_SYMBOLS:
@@ -41,6 +46,38 @@ def _load_close_naver(naver_symbol):
     return pd.Series(closes, index=pd.DatetimeIndex(dates, name="Date"), name="Close")
 
 
+def _load_close_naver_fx(reuters_code):
+    start_date = (pd.Timestamp.today() - pd.Timedelta(days=365 * YEAR_LENGTH + 10)).date()
+    dates, closes = [], []
+    with requests.Session() as session:
+        session.headers["User-Agent"] = "Mozilla/5.0"
+        page = 1
+        # 최신 날짜부터 페이지 단위로 받아 10년 전보다 오래된 데이터가 나오면 중단
+        while True:
+            resp = session.get(
+                NAVER_FX_URL,
+                params={"category": "exchange", "reutersCode": reuters_code,
+                        "page": page, "pageSize": NAVER_FX_PAGE_SIZE},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            if not body.get("isSuccess"):
+                raise ValueError(body.get("message"))
+            rows = body["result"]
+            for row in rows:
+                dates.append(pd.Timestamp(row["localTradedAt"]))
+                closes.append(float(row["closePrice"].replace(",", "")))
+            if len(rows) < NAVER_FX_PAGE_SIZE or dates[-1].date() < start_date:
+                break
+            page += 1
+    if not dates:
+        raise ValueError("응답에 시세 데이터가 없습니다.")
+    close = pd.Series(closes, index=pd.DatetimeIndex(dates, name="Date"), name="Close")
+    # 최신순 → 날짜순, 페이지 경계 중복 제거
+    return close[~close.index.duplicated()].sort_index()
+
+
 def _load_close_yahoo(ticker_symbol):
     dat = yf.Ticker(ticker_symbol)
 
@@ -66,7 +103,13 @@ def _load_close_yahoo(ticker_symbol):
 def load_data(ticker_symbol):
     close = None
     naver_symbol = _naver_symbol(ticker_symbol)
-    if naver_symbol:
+    if ticker_symbol in NAVER_FX_SYMBOLS:
+        try:
+            close = _load_close_naver_fx(NAVER_FX_SYMBOLS[ticker_symbol])
+            print(f"  source: naver fx ({NAVER_FX_SYMBOLS[ticker_symbol]})")
+        except Exception as e:
+            print(f"  naver fx failed ({type(e).__name__}: {e}), fallback to yahoo")
+    elif naver_symbol:
         try:
             close = _load_close_naver(naver_symbol)
             print(f"  source: naver ({naver_symbol})")
