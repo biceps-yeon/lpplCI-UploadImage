@@ -1,3 +1,4 @@
+import hashlib
 import os
 from collections import Counter
 from multiprocessing import Pool
@@ -26,12 +27,19 @@ def _load_cache(cache_path):
         if not np.array_equal(data["params"], PARAMS):
             print(f"  cache params changed, full recompute: {cache_path}")
             return {}, set()
+        # 해시가 없는 예전 형식 캐시는 이번 한 번만 시작일/마지막 가격으로 검증하고 해시를 붙인다
+        if "hash" in data.files:
+            hashes = data["hash"].tolist()
+        else:
+            print(f"  migrating cache without window hash: {cache_path}")
+            hashes = [None] * len(data["t2"])
         cached = {}
-        for t1, t2, p2, fits in zip(data["t1"].tolist(), data["t2"].tolist(),
-                                    data["p2"].tolist(), data["fits"].tolist()):
+        for t1, t2, p2, fits, h in zip(data["t1"].tolist(), data["t2"].tolist(),
+                                       data["p2"].tolist(), data["fits"].tolist(), hashes):
             cached[t2] = {
                 "t1": t1, "t2": t2, "p2": p2,
                 "res": [dict(zip(FIT_KEYS, f)) for f in fits],
+                "_hash": h,
             }
         grid_t2 = set(data["t2"][data["grid"]].tolist())
         return cached, grid_t2
@@ -52,16 +60,26 @@ def _save_cache(cache_path, res, grid_t2):
         t1=np.array([r["t1"] for r in res], dtype=float),
         t2=np.array([r["t2"] for r in res], dtype=float),
         p2=np.array([r["p2"] for r in res], dtype=float),
+        hash=np.array([r["_hash"] for r in res], dtype="U40"),
         fits=np.array([[[f[k] for k in FIT_KEYS] for f in r["res"]] for r in res], dtype=float),
     )
     os.replace(tmp_path, cache_path)
 
 
-def _is_valid(r, observations, end_idx):
-    # 윈도우 시작일과 마지막 가격이 현재 데이터와 같아야 재사용 (액면분할 등으로 과거 가격이 바뀌면 재계산)
+def _is_valid_legacy(r, observations, end_idx):
+    # 예전 형식 캐시 검증: 윈도우 시작일과 마지막 가격만 비교
     times, prices = observations
     return (r["t1"] == times[end_idx - WINDOW_SIZE + 1]
             and np.isclose(r["p2"], prices[end_idx]))
+
+
+def _window_hash(observations, end_idx):
+    # 윈도우 안의 날짜와 가격 전체로 만든 해시: 윈도우 안의 과거 가격이 하나라도 바뀌면(사후 수정, 액면분할,
+    # 날짜 추가/누락) 달라진다. 데이터 소스의 미세한 부동소수점 차이는 무시하도록 log 가격을 반올림한다.
+    window = observations[:, end_idx - WINDOW_SIZE + 1 : end_idx + 1]
+    h = hashlib.sha1(window[0].astype(np.int64).tobytes())
+    h.update(np.round(window[1], 8).tobytes())
+    return h.hexdigest()
 
 
 def compute_lpplci(observations, cache_path=None):
@@ -93,9 +111,12 @@ def compute_lpplci(observations, cache_path=None):
     grid_t2 = {times[i].item() for i in grid}
 
     res, todo = [], []
+    hashes = {i: _window_hash(observations, i) for i in targets}
     for i in targets:
         r = cached.get(times[i].item())
-        if r is not None and _is_valid(r, observations, i):
+        if r is not None and r["_hash"] is None and _is_valid_legacy(r, observations, i):
+            r["_hash"] = hashes[i]
+        if r is not None and r["_hash"] == hashes[i]:
             res.append(r)
         else:
             todo.append(i)
@@ -117,7 +138,10 @@ def compute_lpplci(observations, cache_path=None):
             for i in todo
         ]
         with Pool(processes=min(WORKERS, len(func_arg_map))) as pool:
-            res += pool.map(lppls_model._func_compute_nested_fits, func_arg_map)
+            new_res = pool.map(lppls_model._func_compute_nested_fits, func_arg_map)
+        for i, r in zip(todo, new_res):
+            r["_hash"] = hashes[i]
+        res += new_res
 
     res.sort(key=lambda r: r["t2"])
     _save_cache(cache_path, res, grid_t2)
